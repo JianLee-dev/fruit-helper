@@ -415,4 +415,9 @@ tbody td.blank { color: transparent; }
   .tabs { width: 100%; }
   .tab { padding: 6px 9px; font-size: 12.5px; }
   .pv-meta { display: none; }
+  /* 늘 비어 있는 열은 좁은 화면에서 잠근다 */
+  #preview th:nth-child(3), #preview td:nth-child(3),
+  #preview th:nth-child(4), #preview td:nth-child(4),
+  #preview th:nth-child(12), #preview td:nth-child(12) { display: none; }
+  table { min-width: 840px; }
 }
