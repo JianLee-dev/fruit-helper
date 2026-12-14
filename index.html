@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>발주 양식 변환</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="top">
+    <h1>발주 양식 변환</h1>
+    <nav class="tabs" id="tabs">
+      <button type="button" class="tab is-active" data-tab="upload">1. 업로드 양식 제작</button>
+      <button type="button" class="tab" data-tab="outline" title="다음 단계에서 추가됩니다">2. 생산개요 제작<span class="soon">준비 중</span></button>
+    </nav>
+  </header>
+
+  <main id="pane-upload">
+
+    <section id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="발주 파일 넣기">
+      <div class="dz-main">올본 · 든든 파일을 끌어다 놓으세요</div>
+      <div class="dz-sub">클릭해서 선택 · .xls / .xlsx · 여러 개 한 번에</div>
+      <input type="file" id="fileInput" accept=".xls,.xlsx,.xlsm" multiple hidden>
+    </section>
+
+    <section id="files" class="files" hidden></section>
+
+    <div class="actions">
+      <button type="button" id="convertBtn" class="primary" disabled>변환하기</button>
+    </div>
+
+    <section id="result" class="result" hidden>
+      <div class="cards" id="cards"></div>
+      <section class="warn" id="warn" hidden>
+        <div class="warn-head" id="warnHead"></div>
+        <ul class="warn-list" id="warnList"></ul>
+      </section>
+      <div class="preview-head">
+        <div class="seg" id="seg">
+          <button type="button" data-key="garak" class="is-active">가락</button>
+          <button type="button" data-key="gangseo">강서</button>
+        </div>
+        <div class="pv-meta" id="pvMeta"></div>
+      </div>
+      <div class="table-wrap">
+        <table id="preview">
+          <thead><tr></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <main id="pane-outline" hidden>
+    <div class="placeholder">2단계 ‘생산개요 제작’은 다음에 추가됩니다.</div>
+  </main>
+
+  <footer class="foot"><span id="status"></span></footer>
+</div>
+
+<script src="xlsx.full.min.js"></script>
+<script src="converter.js"></script>
+<script src="workbook.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# 작업용 검사 스크립트와 생성물 (저장소에는 앱만 올린다)
+tests/
+node_modules/
+*.log
+.DS_Store
