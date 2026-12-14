@@ -16,7 +16,7 @@
   ];
   var DAY_NAMES = ['월', '화', '수', '목', '금', '토', '일'];
 
-  // 원본 파일 종류별 열 정의: [헤더명, 헤더가 없을 때 쓰는 열 번호(0부터)]
+  // 원본 파일 종류별 열 정의: [헤더명 또는 헤더명 배열, 헤더가 없을 때 쓰는 열 번호(0부터)]
   var SPECS = {
     allbon: {
       key: 'allbon',
@@ -28,6 +28,7 @@
         name: ['상품명', 6],        // G
         kg: ['발주량', 8],          // I
         date: ['납품예정일자', 26],  // AA
+        preIn: [['선입고일자', '선입고날짜'], 27], // AB (급식선입 날짜)
         note: ['비고', 41]          // AP
       },
       detect: function (set) {
@@ -90,8 +91,13 @@
     for (var k in spec.cols) {
       if (!Object.prototype.hasOwnProperty.call(spec.cols, k)) continue;
       var pair = spec.cols[k];
-      var name = norm(pair[0]);
-      out[k] = has(set, name) ? set[name] : pair[1];
+      var names = Array.isArray(pair[0]) ? pair[0] : [pair[0]];
+      var found = null;
+      for (var j = 0; j < names.length && found == null; j++) {
+        var name = norm(names[j]);
+        if (has(set, name)) found = set[name];
+      }
+      out[k] = found == null ? pair[1] : found;
     }
     return out;
   }
@@ -230,6 +236,31 @@
       var vendorSub = cellText(row[cols.vendorSub]);
       var note = spec.key === 'allbon' ? cellText(row[cols.note]) : '';
 
+      // 올본 AB열(선입고일자)에 날짜가 있으면 그 날짜(급식선입) 기준으로 요일 칸을 채우고,
+      // 비고 맨 앞에 '{납품예정일}일급식선입' / 납품예정일이 없으면 '급식선입' 을 붙인다.
+      var preDate = null, preInRaw = null;
+      if (cols.preIn != null) {
+        preInRaw = row[cols.preIn];
+        preDate = parseDate(preInRaw);
+      }
+      var noteOriginal = note;
+      if (preDate) {
+        var mark = date ? date.d + '일급식선입' : '급식선입';
+        note = noteOriginal ? mark + '/' + noteOriginal : mark;
+        if (!date) {
+          warnings.push({
+            level: 'warn', file: fileName, row: r + 1, coord: coord, name: name,
+            message: '납품예정일자가 비어 있고 선입고날짜만 있어 비고를 "' + mark + '" 로 처리'
+          });
+        }
+      } else if (cellText(preInRaw)) {
+        warnings.push({
+          level: 'warn', file: fileName, row: r + 1, coord: coord, name: name,
+          message: '선입고날짜를 날짜로 읽지 못해 납품예정일 기준으로 처리'
+        });
+      }
+      var effectiveDate = preDate || date;
+
       var compact = coord.replace(/\s+/g, '');
       var dest = null;
       if (compact.indexOf('가락') === 0) dest = 'garak';
@@ -241,7 +272,7 @@
           message: '좌표가 가락/강서로 시작하지 않아 제외'
         });
       }
-      if (!date) {
+      if (!effectiveDate) {
         warnings.push({
           level: 'warn', file: fileName, row: r + 1, coord: coord, name: name,
           message: '납품예정일을 읽지 못해 요일 칸을 비움'
@@ -257,8 +288,9 @@
       orders.push({
         file: fileName, row: r + 1, kind: spec.key,
         name: name, kg: kg, grams: gramsInName(name),
-        date: date, coord: coord, vendor: vendor, vendorSub: vendorSub,
-        note: note, dest: dest
+        date: effectiveDate, deliveryDate: date, preDate: preDate,
+        coord: coord, vendor: vendor, vendorSub: vendorSub,
+        note: note, noteOriginal: noteOriginal, dest: dest
       });
     }
 
@@ -279,7 +311,8 @@
       for (var d = 0; d < 7; d++) cells.push(d === day ? qty : null);
       cells.push(null);                                  // 총 량
       var vendor = o.vendor || '';
-      if (o.vendorSub) vendor = vendor + '[' + o.vendorSub + ']';
+      // 거래처학교는 닫는 괄호 없이 '학교명[거래처명' 형태로 적는다.
+      if (o.vendorSub) vendor = vendor + '[' + o.vendorSub;
       cells.push(vendor);                                // 거래처학교
       cells.push(o.note ? o.note : null);                // 비고
       rows.push({ no: i + 1, cells: cells, order: o, qty: qty, day: day });
