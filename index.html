@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>발주 양식 변환</title>
+<title>과일 발주 도우미</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <div class="app">
 
   <header class="top">
-    <h1>발주 양식 변환</h1>
+    <h1>과일 발주 도우미</h1>
     <nav class="tabs" id="tabs">
       <button type="button" class="tab is-active" data-tab="upload">1. 업로드 양식 제작</button>
-      <button type="button" class="tab" data-tab="outline" title="다음 단계에서 추가됩니다">2. 생산개요 제작<span class="soon">준비 중</span></button>
+      <button type="button" class="tab" data-tab="outline">2. 생산개요 제작</button>
     </nav>
   </header>
 
@@ -55,15 +55,94 @@
   </main>
 
   <main id="pane-outline" hidden>
-    <div class="placeholder">2단계 ‘생산개요 제작’은 다음에 추가됩니다.</div>
+
+    <section class="ol-week">
+      <div class="wk-box">
+        <label for="olWeek">주차</label>
+        <input id="olWeek" type="text" inputmode="numeric" autocomplete="off" aria-label="주차 (월/일)">
+        <span class="wk-tail">일주</span>
+      </div>
+      <div class="wk-src" id="olWeekSrc">발주서를 올리면 주차와 파일 이름을 채웁니다</div>
+    </section>
+
+    <div class="ol-drops">
+      <section class="ol-drop" id="dropS" data-vendor="singsing" tabindex="0" role="button" aria-label="싱싱플러스 발주서 넣기">
+        <div class="od-tag">싱싱플러스 발주서</div>
+        <div class="od-main" id="olDropMainS">끌어다 놓거나 눌러서 선택</div>
+        <div class="od-sub">.xlsx / .xls · 여러 개</div>
+        <input type="file" id="olFileS" accept=".xls,.xlsx" multiple hidden>
+      </section>
+      <section class="ol-drop" id="dropB" data-vendor="barmi" tabindex="0" role="button" aria-label="바르미 발주서 넣기">
+        <div class="od-tag">바르미 발주서</div>
+        <div class="od-main" id="olDropMainB">끌어다 놓거나 눌러서 선택</div>
+        <div class="od-sub">.xlsx / .xls · 여러 개</div>
+        <input type="file" id="olFileB" accept=".xls,.xlsx" multiple hidden>
+      </section>
+    </div>
+
+    <section id="olFiles" class="files" hidden></section>
+
+    <section id="olLink" class="ol-block" hidden>
+      <div class="ol-block-head">
+        <span id="olLinkHead">연결이 필요한 상품명</span>
+      </div>
+      <div id="olLinkRows" class="link-rows"></div>
+      <details class="ol-more" id="olLinkDone" hidden>
+        <summary id="olLinkDoneHead">연결된 상품</summary>
+        <div id="olLinkDoneRows" class="link-rows"></div>
+      </details>
+      <details class="ol-more" id="olSaved" hidden>
+        <summary id="olSavedHead">저장된 연결</summary>
+        <div id="olSavedRows" class="link-rows"></div>
+      </details>
+    </section>
+
+    <details class="ol-block" id="olStockBlock" hidden>
+      <summary id="olStockHead">기초재고 입력</summary>
+      <div id="olStockRows" class="stock-rows"></div>
+    </details>
+
+    <div class="actions">
+      <button type="button" id="olBuild" class="primary" disabled>생산개요 만들기</button>
+    </div>
+
+    <section id="olResult" class="result" hidden>
+      <div class="cards" id="olCards"></div>
+      <div class="ol-note" id="olNote"></div>
+      <div class="preview-head">
+        <span class="pv-title">발주 집계</span>
+        <div class="pv-meta" id="olPvMeta"></div>
+      </div>
+      <div class="table-wrap ol-agg-wrap">
+        <table id="olAgg">
+          <thead><tr><th>품목</th><th>월</th><th>화</th><th>수</th><th>목</th><th>금</th><th>계</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <details class="ol-more ol-tpl">
+      <summary>원본 양식 바꾸기 (선택)</summary>
+      <p class="ol-hint">회사에서 쓰는 <b>생산개요.xlsx</b> 를 직접 올리면 그 파일의 서식·수식·메모를 그대로 씁니다. 비워 두면 앱에 들어 있는 양식을 씁니다.</p>
+      <div class="ol-tpl-row">
+        <input type="file" id="olTplFile" accept=".xlsx">
+        <button type="button" id="olTplReset" class="ghost">기본 양식으로</button>
+      </div>
+      <div class="ol-hint" id="olTplName"></div>
+    </details>
+
+    <div class="ol-busy" id="olBusy" hidden>읽는 중…</div>
   </main>
 
   <footer class="foot"><span id="status"></span></footer>
 </div>
 
 <script src="xlsx.full.min.js"></script>
+<script src="jszip.min.js"></script>
 <script src="converter.js"></script>
 <script src="workbook.js"></script>
+<script src="outline.js"></script>
 <script src="app.js"></script>
+<script src="outline-ui.js"></script>
 </body>
 </html>
