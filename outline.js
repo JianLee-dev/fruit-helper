@@ -665,7 +665,7 @@
     var cellRe = new RegExp('<' + p + 'c\\b([^>]*?)(?:/>|>([\\s\\S]*?)</' + p + 'c>)', 'g');
     var parts = [], last = 0, m, list = [];
     while ((m = cellRe.exec(body))) {
-      list.push({ start: m.index, end: cellRe.lastIndex, attrs: m[1], body: m[2] || '' });
+      list.push({ start: m.index, end: cellRe.lastIndex, attrs: m[1], body: m[2] || '', raw: m[0], changed: false });
     }
     var changed = Object.keys(changes || {});
     if (!changed.length) return rowXml;
@@ -681,6 +681,7 @@
       if (found) {
         found.attrs = withType(found.attrs, spec.kind === 's' ? 'inlineStr' : '');
         found.body = cellInner(p, spec.kind, spec.value);
+        found.changed = true;
       } else {
         var newAttrs = ' r="' + ref + '"' + (spec.style != null ? ' s="' + spec.style + '"' : '') +
           (spec.kind === 's' ? ' t="inlineStr"' : '');
@@ -697,6 +698,7 @@
     var out = '';
     for (i = 0; i < list.length; i++) {
       var c = list[i];
+      if (!c.changed && c.raw) { out += c.raw; continue; }
       out += '<' + p + 'c' + c.attrs + '>' + c.body + '</' + p + 'c>';
     }
     return '<' + p + 'row' + rowAttrText + '>' + out + '</' + p + 'row>';
