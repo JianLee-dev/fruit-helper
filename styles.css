@@ -622,9 +622,9 @@ tbody td.blank { color: transparent; }
 
 .ol-agg-wrap { max-height: 52vh; }
 
-#olAgg { min-width: 0; width: 100%; }
-#olAgg th:first-child, #olAgg td:first-child { width: auto; }
-#olAgg th:not(:first-child), #olAgg td:not(:first-child) { width: 62px; text-align: center; }
+#olAgg { min-width: 0; width: 100%; table-layout: auto; }
+#olAgg th:first-child { width: 100%; }
+#olAgg th:not(:first-child), #olAgg td:not(:first-child) { min-width: 38px; text-align: center; white-space: nowrap; }
 #olAgg tbody td.agg-item { font-weight: 600; }
 #olAgg tbody td.agg-sum { font-weight: 700; }
 #olAgg th { text-align: left; }
