@@ -569,6 +569,27 @@ tbody td.blank { color: transparent; }
 
 .lr-alt { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 .link-row.unsure .lr-alt { color: #a8580f; }
+.lr-alt.is-new { color: #2f6b3a; font-weight: 600; }
+
+.lr-edit { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.lr-input {
+  width: 58px;
+  -webkit-appearance: none;
+  appearance: textfield;
+  -moz-appearance: textfield;
+  font: inherit;
+  font-size: 12px;
+  text-align: right;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 5px;
+  background: #fcfcfa;
+  font-variant-numeric: tabular-nums;
+}
+.lr-input::-webkit-outer-spin-button,
+.lr-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.lr-input-wide { width: 66px; text-align: center; }
+.lr-unit { font-size: 11.5px; color: var(--muted); }
 .lr-arrow { color: var(--muted); }
 .lr-target { color: var(--ink-2); flex: 1 1 auto; min-width: 0; }
 

@@ -8,23 +8,27 @@
 
   var TPL_URL = 'assets/outline-template.xlsx';
   var SAVE_KEY = 'fruit-helper.outline.mappings.v1';
+  var ADD_KEY = 'fruit-helper.outline.additions.v1';
   var VENDOR_LABEL = { singsing: '싱싱플러스', barmi: '바르미' };
   var DAYS = OL.DAYS;
 
   var $ = function (id) { return document.getElementById(id); };
   var state = {
     orders: { singsing: [], barmi: [] },
-    tpl: null,            // { bytes, catalog, sst, label }
+    tplBase: null,        // 양식 그대로 { bytes, sheetXml, sst, label }
+    tpl: null,            // 새 행을 넣은 상태 { bytes, sheetXml, catalog, sst, label }
+    expanded: null,       // { byKey, inverse, inserts, warnings }
     resolved: {},
     stock: {},
     weekLabel: '',
     weekAuto: true,
     saved: loadSaved(),
+    additions: loadAdditions(),   // { items:{key:{name,unit}}, grams:{key:{fruit,grams}} }
     built: null,
     busy: false
   };
 
-  /* ── 저장된 연결 ─────────────────────────────────────────── */
+  /* ── 저장된 연결 · 새 행 ────────────────────────────────── */
   function loadSaved() {
     try {
       var raw = localStorage.getItem(SAVE_KEY);
@@ -33,6 +37,16 @@
   }
   function saveSaved() {
     try { localStorage.setItem(SAVE_KEY, JSON.stringify(state.saved)); } catch (e) { /* 무시 */ }
+  }
+  function loadAdditions() {
+    try {
+      var raw = localStorage.getItem(ADD_KEY);
+      var v = raw ? JSON.parse(raw) : null;
+      return v && v.items && v.grams ? v : { items: {}, grams: {} };
+    } catch (e) { return { items: {}, grams: {} }; }
+  }
+  function saveAdditions() {
+    try { localStorage.setItem(ADD_KEY, JSON.stringify(state.additions)); } catch (e) { /* 무시 */ }
   }
 
   /* ── 작은 도우미 ─────────────────────────────────────────── */
@@ -78,17 +92,106 @@
         var sstFile = zip.file('xl/sharedStrings.xml');
         var p = sstFile ? sstFile.async('string') : Promise.resolve('');
         return p.then(function (sstXml) {
-          var sst = OL.parseSharedStrings(sstXml);
-          var model = OL.parseSheet(sheetXml);
-          var cat = OL.buildCatalog(model, sst);
-          state.tpl = { bytes: bytes, catalog: cat, sst: sst, label: label };
-          $('olTplName').textContent = label + ' · 품목 ' + cat.entries.length + '개';
+          state.tplBase = { bytes: bytes, sheetXml: sheetXml, sst: OL.parseSharedStrings(sstXml), label: label };
+          refreshExpanded();
           resolveAll();
           render();
           return state.tpl;
         });
       });
     });
+  }
+
+  /* 새 품목·새 단량 행을 넣은 시트를 다시 만든다 (연결·재고 목록도 이 카탈로그를 쓴다) */
+  function refreshExpanded() {
+    if (!state.tplBase) { state.tpl = null; state.expanded = null; return; }
+    var prev = state.expanded;
+    var ex = OL.expandAdditions(state.tplBase.sheetXml, state.tplBase.sst, additionsForExpand());
+    remapStock(prev, ex);
+    state.expanded = ex;
+    state.tpl = { bytes: state.tplBase.bytes, sheetXml: ex.sheetXml, catalog: ex.catalog,
+      sst: state.tplBase.sst, label: state.tplBase.label, inserts: ex.inserts };
+    var n = ex.inserts ? ex.inserts.length : 0;
+    $('olTplName').textContent = state.tplBase.label + ' · 품목 ' + ex.catalog.entries.length + '개' +
+      (n ? ' · 새로 넣은 행 ' + n + '개' : '');
+    invalidate();
+  }
+
+  /* 새 행을 더 넣어 행 번호가 밀리면, 이미 넣어 둔 기초재고를 같은 줄로 따라 옮긴다 */
+  function remapStock(prev, next) {
+    if (!prev || !next) return;
+    var moved = false, out = {};
+    Object.keys(state.stock).forEach(function (k) {
+      var row = parseInt(k, 10), target = null;
+      if (prev.inverse && prev.inverse[row] != null) {
+        var base = prev.inverse[row];
+        target = next.rowMap && next.rowMap[base] != null ? next.rowMap[base] : row;
+      } else {
+        var info = null, i;
+        for (i = 0; i < (prev.inserts || []).length; i++) if (prev.inserts[i].finalRow === row) info = prev.inserts[i];
+        if (info) {
+          for (i = 0; i < (next.inserts || []).length; i++) {
+            var x = next.inserts[i];
+            if (x.kind === info.kind && x.fruit === info.fruit && x.grams === info.grams && x.name === info.name) { target = x.finalRow; break; }
+          }
+        }
+      }
+      if (target == null) target = row;
+      if (target !== row) moved = true;
+      out[target] = state.stock[k];
+    });
+    if (moved) state.stock = out;
+  }
+
+  function additionsForExpand() {
+    var items = [], grams = [];
+    Object.keys(state.additions.items).forEach(function (k) {
+      var it = state.additions.items[k];
+      items.push({ key: k, name: it.name, unit: it.unit });
+    });
+    Object.keys(state.additions.grams).forEach(function (k) {
+      var g = state.additions.grams[k];
+      grams.push({ key: k, fruit: g.fruit, grams: g.grams });
+    });
+    return { items: items, grams: grams };
+  }
+
+  /* 새 단량 행을 넣을 수 있는 과일 블록 후보 (상품명과 닮은 순서) */
+  function gramCandidates(name) {
+    var grams = OL.gramsInName(name);
+    if (grams == null || !state.expanded) return { grams: null, list: [] };
+    var sst = state.tplBase.sst;
+    var blocks = OL.findBlocks(state.expanded.model, sst);
+    var cores = OL.nameCores(name);
+    var list = [];
+    blocks.forEach(function (b) {
+      if (!b.name || /합계/.test(b.name)) return;
+      if (b.lastRow < b.firstRow) return;
+      var nn = OL.normName(b.name);
+      var score = 0;
+      cores.forEach(function (c) { score = Math.max(score, OL.nameScore(c, nn)); });
+      if (score >= 0.35) list.push({ fruit: b.name, score: score });
+    });
+    list.sort(function (a, b) { return b.score - a.score; });
+    return { grams: grams, list: list.slice(0, 3) };
+  }
+
+  function cleanProductName(name) {
+    return String(name || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim() || String(name || '');
+  }
+  function guessUnit(name) {
+    var it = findOrderItem(name);
+    if (it && it.unit) return it.unit;
+    if (/\d\s*kg/i.test(name)) return 'kg';
+    if (/\d\s*g(?![가-힣a-zA-Z])/i.test(name)) return '개';
+    return '개';
+  }
+  function findOrderItem(name) {
+    var found = null;
+    allOrders().forEach(function (o) {
+      o.items.forEach(function (it) { if (!found && it.name === name) found = it; });
+    });
+    return found;
   }
 
   function defaultTemplate() {
@@ -166,7 +269,8 @@
   /* ── 상품 연결 ───────────────────────────────────────────── */
   function resolveAll() {
     if (!state.tpl) { state.resolved = {}; return; }
-    state.resolved = OL.resolveProducts(allProducts(), state.tpl.catalog, state.saved);
+    state.resolved = OL.resolveProducts(allProducts(), state.tpl.catalog, state.saved,
+      state.expanded ? state.expanded.byKey : null);
     if (!state.weekLabel || state.weekAuto) {
       var w = OL.weekFromOrders(allOrders());
       if (w) { state.weekLabel = w.label; state.weekAuto = true; $('olWeek').value = w.label.replace(/\s*일주$/, ''); }
@@ -193,7 +297,28 @@
     });
   }
 
-  function makeSelect(name, currentRow) {
+  function rebuild() {
+    refreshExpanded();
+    resolveAll();
+    render();
+  }
+
+  function insertedRowInfo(row) {
+    var list = (state.expanded && state.expanded.inserts) || [];
+    for (var i = 0; i < list.length; i++) if (list[i].finalRow === row) return list[i];
+    return null;
+  }
+
+  function selectValueFor(name) {
+    var r = state.resolved[name];
+    if (!r || !r.row) return '';
+    if (r.source === 'added') return 'r:' + r.row;
+    var e = state.tpl.catalog.byRow[r.row];
+    var base = e && e.baseRow != null ? e.baseRow : r.row;
+    return 'b:' + base;
+  }
+
+  function makeSelect(name) {
     var sel = document.createElement('select');
     sel.className = 'link-select';
     sel.setAttribute('data-name', name);
@@ -205,28 +330,114 @@
     groups['냉동'].label = '냉동과일';
     groups['기타'].label = '기타';
     state.tpl.catalog.entries.forEach(function (e) {
-      var o = el('option', null, e.label + ' · ' + e.row + '행');
-      o.value = String(e.row);
+      var added = e.baseRow == null;
+      var o = el('option', null, e.label + (added ? ' · 새 행' : ' · ' + e.row + '행'));
+      /* value 는 양식 기준 행(baseRow). 새 행이 끼어들어 행 번호가 밀려도 연결이 어긋나지 않는다 */
+      o.value = added ? 'r:' + e.row : 'b:' + e.baseRow;
       (groups[e.section] || groups['기타']).appendChild(o);
     });
     ['신선', '냉동', '기타'].forEach(function (k) {
       if (groups[k].children.length) sel.appendChild(groups[k]);
     });
-    sel.value = currentRow ? String(currentRow) : '';
+
+    /* 양식에 없는 새 품목·새 단량 행 */
+    var add = document.createElement('optgroup');
+    add.label = '새 행으로 추가';
+    var oItem = el('option', null, '+ 새 품목으로 추가 (기타 영역)');
+    oItem.value = 'new:item';
+    add.appendChild(oItem);
+    var cand = gramCandidates(name);
+    if (cand.grams != null) {
+      cand.list.forEach(function (c) {
+        var og = el('option', null, '+ ' + c.fruit + '에 새 단량(' + cand.grams + 'g) 행 추가');
+        og.value = 'new:gram:' + c.fruit + '|' + cand.grams;
+        add.appendChild(og);
+      });
+    }
+    sel.appendChild(add);
+
+    sel.value = selectValueFor(name);
     sel.addEventListener('change', function () {
-      var row = sel.value ? parseInt(sel.value, 10) : null;
       var key = OL.mapKey(name);
-      if (row) {
+      var v = sel.value;
+      delete state.additions.items[key];
+      delete state.additions.grams[key];
+      delete state.saved[key];
+      if (v === 'new:item') {
+        state.additions.items[key] = { name: cleanProductName(name), unit: guessUnit(name), product: name };
+      } else if (v.indexOf('new:gram:') === 0) {
+        var parts = v.slice(9).split('|');
+        state.additions.grams[key] = { fruit: parts[0], grams: parseFloat(parts[1]), product: name };
+      } else if (v.indexOf('r:') === 0) {
+        var row = parseInt(v.slice(2), 10);
+        var info = insertedRowInfo(row);
         var entry = state.tpl.catalog.byRow[row];
-        state.saved[key] = { row: row, label: entry ? entry.label : String(row), name: name };
-      } else {
-        delete state.saved[key];
+        if (info && info.kind === 'gram') state.additions.grams[key] = { fruit: info.fruit, grams: info.grams, product: name };
+        else if (info && info.kind === 'item') state.additions.items[key] = { name: info.name, unit: info.unit, product: name };
+        else if (entry) state.saved[key] = { baseRow: entry.baseRow != null ? entry.baseRow : row, label: entry.label, name: name };
+      } else if (v.indexOf('b:') === 0) {
+        var base = parseInt(v.slice(2), 10);
+        var be = state.tpl.catalog.byBaseRow[base];
+        state.saved[key] = { baseRow: base, label: be ? be.label : '', name: name };
       }
       saveSaved();
-      resolveAll();
-      render();
+      saveAdditions();
+      rebuild();
     });
     return sel;
+  }
+
+  /* 새로 만든 행에 붙는 작은 편집칸 (단량 g · 단위) */
+  function addedEditor(name) {
+    var key = OL.mapKey(name);
+    var wrap = el('span', 'lr-edit');
+    var g = state.additions.grams[key];
+    var it = state.additions.items[key];
+    if (g) {
+      var gi = document.createElement('input');
+      gi.type = 'number';
+      gi.className = 'lr-input';
+      gi.min = '1';
+      gi.step = 'any';
+      gi.value = g.grams;
+      gi.title = '단량(g)'; 
+      gi.setAttribute('aria-label', '단량(g)');
+      gi.addEventListener('change', function () {
+        var v = parseFloat(gi.value);
+        if (!isFinite(v) || v <= 0) { gi.value = g.grams; return; }
+        state.additions.grams[key] = { fruit: g.fruit, grams: v, product: g.product };
+        saveAdditions();
+        rebuild();
+      });
+      wrap.appendChild(gi);
+      wrap.appendChild(el('span', 'lr-unit', 'g'));
+    } else if (it) {
+      var ui = document.createElement('input');
+      ui.type = 'text';
+      ui.className = 'lr-input lr-input-wide';
+      ui.value = it.unit || '';
+      ui.title = '단위 (개·봉·kg)'; 
+      ui.setAttribute('aria-label', '단위');
+      ui.addEventListener('change', function () {
+        state.additions.items[key] = { name: it.name, unit: ui.value.trim(), product: it.product };
+        saveAdditions();
+        rebuild();
+      });
+      wrap.appendChild(ui);
+    }
+    if (g || it) {
+      var x = el('button', 'remove', '×');
+      x.type = 'button';
+      x.title = '새 행 지우기';
+      x.addEventListener('click', function () {
+        delete state.additions.grams[key];
+        delete state.additions.items[key];
+        saveAdditions();
+        rebuild();
+      });
+      wrap.appendChild(x);
+    }
+    return wrap;
   }
 
   function renderLinks() {
@@ -248,7 +459,7 @@
         row.appendChild(el('span', 'lr-name', name));
         var guess = state.resolved[name];
         var wrap = el('div', 'lr-pick');
-        wrap.appendChild(makeSelect(name, guess && guess.row ? guess.row : ''));
+        wrap.appendChild(makeSelect(name));
         if (guess && guess.alt) wrap.appendChild(el('span', 'lr-alt', '비슷한 품목: ' + guess.alt.label + ' ' + guess.alt.row + '행'));
         row.appendChild(wrap);
         rows.appendChild(row);
@@ -275,26 +486,31 @@
         var line = el('div', 'link-row done' + (r.confident ? '' : ' unsure'));
         line.appendChild(el('span', 'lr-name', name));
         var pick = el('div', 'lr-pick');
-        pick.appendChild(makeSelect(name, r.row));
-        if (!r.confident) pick.appendChild(el('span', 'lr-alt', '자동으로 골랐습니다 — 확인해 주세요'));
+        pick.appendChild(makeSelect(name));
+        if (r.source === 'added') {
+          pick.appendChild(el('span', 'lr-alt is-new', r.added === 'gram' ? '새 단량 행' : '새 품목 행'));
+          pick.appendChild(addedEditor(name));
+        } else if (!r.confident) pick.appendChild(el('span', 'lr-alt', '자동으로 골랐습니다 — 확인해 주세요'));
         line.appendChild(pick);
         doneRows.appendChild(line);
       });
     } else { done.hidden = true; }
 
-    /* 저장된 연결 관리 */
+    /* 저장된 연결 · 새로 만든 행 관리 */
     var keys = Object.keys(state.saved);
+    var ak = Object.keys(state.additions.grams), bi = Object.keys(state.additions.items);
     var savedBox = $('olSaved'), savedRows = $('olSavedRows');
-    if (keys.length) {
+    if (keys.length || ak.length || bi.length) {
       savedBox.hidden = false;
-      $('olSavedHead').textContent = '저장된 연결 ' + keys.length + '개 (다음에도 그대로 씁니다)';
+      $('olSavedHead').textContent = '저장된 연결 ' + (keys.length + ak.length + bi.length) +
+        '개 (다음에도 그대로 씁니다)';
       savedRows.textContent = '';
       keys.forEach(function (k) {
         var v = state.saved[k];
         var line = el('div', 'link-row saved');
         line.appendChild(el('span', 'lr-name', v.name || k));
         line.appendChild(el('span', 'lr-arrow', '→'));
-        line.appendChild(el('span', 'lr-target', (v.label || '') + ' · ' + v.row + '행'));
+        line.appendChild(el('span', 'lr-target', (v.label || '') + ' · ' + (v.baseRow != null ? v.baseRow : v.row) + '행'));
         var x = el('button', 'remove', '×');
         x.type = 'button';
         x.title = '저장된 연결 지우기';
@@ -303,6 +519,40 @@
           saveSaved();
           resolveAll();
           render();
+        });
+        line.appendChild(x);
+        savedRows.appendChild(line);
+      });
+      ak.forEach(function (k) {
+        var g = state.additions.grams[k];
+        var line = el('div', 'link-row saved');
+        line.appendChild(el('span', 'lr-name', g.product || k.split('|')[0]));
+        line.appendChild(el('span', 'lr-arrow', '→'));
+        line.appendChild(el('span', 'lr-target', g.fruit + ' 새 단량 ' + g.grams + 'g 행'));
+        var x = el('button', 'remove', '×');
+        x.type = 'button';
+        x.title = '새 단량 행 지우기';
+        x.addEventListener('click', function () {
+          delete state.additions.grams[k];
+          saveAdditions();
+          rebuild();
+        });
+        line.appendChild(x);
+        savedRows.appendChild(line);
+      });
+      bi.forEach(function (k) {
+        var it = state.additions.items[k];
+        var line = el('div', 'link-row saved');
+        line.appendChild(el('span', 'lr-name', it.product || k.split('|')[0]));
+        line.appendChild(el('span', 'lr-arrow', '→'));
+        line.appendChild(el('span', 'lr-target', '새 품목 «' + it.name + '» (' + (it.unit || '') + ')'));
+        var x = el('button', 'remove', '×');
+        x.type = 'button';
+        x.title = '새 품목 행 지우기';
+        x.addEventListener('click', function () {
+          delete state.additions.items[k];
+          saveAdditions();
+          rebuild();
         });
         line.appendChild(x);
         savedRows.appendChild(line);
@@ -507,9 +757,10 @@
     var year = (OL.weekFromOrders(orders) || {}).sunday ? OL.weekFromOrders(orders).sunday.getFullYear() : new Date().getFullYear();
     var summaryName = OL.summaryFileName(state.weekLabel, year);
 
+    var buildOpts = { sheetXml: state.tpl.sheetXml, inserts: state.expanded ? state.expanded.inserts : [] };
     Promise.all([
-      OL.buildFull(JSZip, bytes, inputs),
-      OL.buildSummary(JSZip, bytes, inputs)
+      OL.buildFull(JSZip, bytes, inputs, buildOpts),
+      OL.buildSummary(JSZip, bytes, inputs, buildOpts)
     ]).then(function (out) {
       var fullBytes = out[0], summ = out[1];
       state.built = {
@@ -584,6 +835,8 @@
   $('olTplReset').addEventListener('click', function () {
     $('olTplFile').value = '';
     state.tpl = null;
+    state.tplBase = null;
+    state.expanded = null;
     defaultTemplate().then(function () { invalidate(); render(); });
   });
 

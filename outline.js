@@ -458,6 +458,40 @@
     var m = /(\d+(?:\.\d+)?)\s*g(?![가-힣a-zA-Z])/i.exec(text);
     return m ? parseFloat(m[1]) : null;
   }
+
+  /* C열 값 해석
+   *  '9.75'      → { weight: 9.75, unit: '' }      (단량 g 또는 박스 무게)
+   *  '40g/개'    → { weight: 40,   unit: '개' }     (단량과 단위를 한 칸에)
+   *  'kg'·'봉'   → { weight: null, unit: 'kg' }
+   */
+  function parseUnitSpec(text) {
+    var t = s(text);
+    if (!t) return { weight: null, unit: '' };
+    var m = /^(\d+(?:\.\d+)?)\s*(?:g|그램)\s*(?:\/\s*(.*))?$/i.exec(t);
+    if (m) return { weight: parseFloat(m[1]), unit: s(m[2]) };
+    if (/^\d+(?:\.\d+)?$/.test(t)) return { weight: parseFloat(t), unit: '' };
+    var m2 = /^(\d+(?:\.\d+)?)\s*(?:kg|킬로)\s*(?:\/\s*(.*))?$/i.exec(t);
+    if (m2) return { weight: null, unit: s(m2[2]) || m2[0] };
+    return { weight: null, unit: t };
+  }
+
+  /* 복합 제품 표시 — '아이스 망고 앤 치즈큐브'·'케이준 통살치킨까스'처럼
+   *  과일 이름이 들어 있어도 과일 단품이 아닌 것들. 과일 단품 줄로 잘못 연결되지 않게 한다.
+   */
+  var COMPOSITES = [
+    ['치즈큐브', /치즈\s*큐브/], ['큐브', /큐브/],
+    ['앤', /(^|[^가-힣])앤([^가-힣]|$)/],
+    ['까스', /까스/], ['텐더', /텐더/], ['치킨', /치킨/], ['감자', /감자/],
+    ['바', /[가-힣]바(?![가-힣])/],
+    ['피자', /피자/], ['주스', /주스/], ['잼', /잼/], ['스무디', /스무디/],
+    ['샐러드', /샐러드/], ['떡', /떡/], ['만두', /만두/], ['호떡', /호떡/]
+  ];
+  function compositeMarkers(text) {
+    var t = s(text).toLowerCase();
+    var out = [];
+    for (var i = 0; i < COMPOSITES.length; i++) if (COMPOSITES[i][1].test(t)) out.push(COMPOSITES[i][0]);
+    return out;
+  }
   function variantInName(t) {
     var text = s(t);
     if (/조각/.test(text)) return '조각';
@@ -499,6 +533,8 @@
       if (d === '소계' || /합계/.test(b)) ends.push({ row: r, name: b });
     }
     var bounds = [38].concat(ends.map(function (e) { return e.row; }));
+    /* 마지막 소계 아래(새 품목을 넣는 빈 영역)도 한 구간으로 본다 */
+    if (maxRow > bounds[bounds.length - 1]) bounds.push(maxRow + 1);
 
     for (var si = 1; si < bounds.length; si++) {
       var from = bounds[si - 1] + 1, to = bounds[si] - 1;
@@ -510,11 +546,25 @@
         if (!cVal) continue;
         if (bName && /^\d+(\.\d+)?$/.test(bName)) continue;
         var cTxt = s(cellText(cVal, sst));
-        var weight = null, unit = '';
-        if (/^\d+(\.\d+)?$/.test(cTxt)) weight = parseFloat(cTxt);
-        else unit = cTxt;
+        /* C도 B도 비어 있는 빈 줄(서식만 남은 줄)은 품목이 아니다 */
+        if (!cTxt && !bName) continue;
+        var spec = parseUnitSpec(cTxt);
+        var weight = spec.weight, unit = spec.unit;
         var name = cur || endName;
         if (!name) continue;
+        /* 기타 영역은 단량(g)이 C열이 아니라 품목 이름에 붙어 있다.
+         *  '요술감자 50g' → 이름 '요술감자' + 50g, '케이준까스60' → 이름 '케이준까스' + 60g
+         */
+        if (weight == null && unit && sectionOf(r) === '기타') {
+          var g = gramsInName(name);
+          if (g != null) {
+            var cut = name.replace(/\s*\d+(?:\.\d+)?\s*g(?![가-힣a-zA-Z])/i, '').trim();
+            if (cut) { weight = g; name = cut; }
+          } else {
+            var tm = /^(.*[^\d\s])\s*(\d{2,4})$/.exec(name);
+            if (tm) { weight = parseFloat(tm[2]); name = tm[1].trim(); }
+          }
+        }
         var variant = dVal && dVal !== '소계' ? dVal : '';
         var entry = {
           row: r, name: name, weight: weight, unit: unit, variant: variant,
@@ -525,7 +575,9 @@
         byRow[r] = entry;
       }
     }
-    return { entries: entries, byRow: byRow };
+    var byBaseRow = {};
+    entries.forEach(function (e) { e.baseRow = e.row; byBaseRow[e.row] = e; });
+    return { entries: entries, byRow: byRow, byBaseRow: byBaseRow };
   }
 
   function labelOf(name, weight, unit, variant) {
@@ -553,9 +605,18 @@
 
   function matchProduct(name, catalog) {
     var core = normName(name), cores = nameCores(name), grams = gramsInName(name), variant = variantInName(name);
+    var marks = compositeMarkers(name);
     var best = [], i, e, score, nn;
     for (i = 0; i < catalog.entries.length; i++) {
       e = catalog.entries[i];
+      /* 새로 넣은 행(양식에 없던 품목·단량)은 이름이 비슷한 다른 상품을 자동으로 빨아들이지 않는다.
+       *  같은 상품명은 mapKey 로 곧바로 잇고, 다른 상품은 화면에서 직접 고른다.
+       */
+      if (e.baseRow == null) continue;
+      /* 복합 제품(치즈큐브·까스·텐더·감자 …)은 같은 표시가 있는 품목줄에만 잇는다.
+       *  '아이스 망고 앤 치즈큐브 40g' → 과일 단품 '망고 40g' 으로 새지 않게.
+       */
+      if (marks.length && !entryMarks(e).some(function (m) { return marks.indexOf(m) >= 0; })) continue;
       if (grams != null && e.weight != null && Math.abs(e.weight - grams) > 0.001) continue;
       if (grams != null && e.weight == null && e.unit && !/^(g|그램)$/.test(e.unit)) continue;
       /* 상품명에 단량이 있는데 이름만 있고 단량·단위가 없는 품목줄(빈 C열)은 고를 수 없다 */
@@ -587,19 +648,46 @@
     return score;
   }
 
+  function entryMarks(entry) {
+    if (!entry._marks) entry._marks = compositeMarkers([entry.name, entry.unit, entry.variant].join(' '));
+    return entry._marks;
+  }
+
   function mapKey(name) {
     return normName(name) + '|' + (gramsInName(name) || '');
   }
 
-  /* 상품명 → { row, label, source:'saved'|'auto'|'none', confident } */
-  function resolveProducts(names, catalog, saved) {
-    var out = {}, i, name, key, hit, m;
+  /* 저장해 둔 연결(행 번호는 양식 기준 행). 새 행이 끼어들어 행 번호가 밀렸을 수 있으므로
+   *  양식 기준 행(baseRow)·라벨 순으로 다시 찾는다.
+   */
+  function savedEntryOf(catalog, hit) {
+    if (!hit) return null;
+    var want = hit.baseRow != null ? hit.baseRow : hit.row;
+    if (want != null && catalog.byBaseRow && catalog.byBaseRow[want]) return catalog.byBaseRow[want];
+    if (want != null && catalog.byRow && catalog.byRow[want]) return catalog.byRow[want];
+    if (hit.label) {
+      for (var i = 0; i < catalog.entries.length; i++) if (catalog.entries[i].label === hit.label) return catalog.entries[i];
+    }
+    return null;
+  }
+
+  /* 상품명 → { row, label, source:'added'|'saved'|'auto'|'none', confident }
+   *  added: 사용자가 '새 품목'·'새 단량' 으로 만든 행 (byKey: mapKey → {row,kind,…})
+   */
+  function resolveProducts(names, catalog, saved, byKey) {
+    var out = {}, i, name, key, hit, m, e;
     for (i = 0; i < names.length; i++) {
       name = names[i];
       key = mapKey(name);
+      if (byKey && byKey[key] && catalog.byRow[byKey[key].row]) {
+        out[name] = { row: byKey[key].row, label: catalog.byRow[byKey[key].row].label,
+          source: 'added', confident: true, added: byKey[key].kind };
+        continue;
+      }
       hit = saved && saved[key];
-      if (hit && catalog.byRow[hit.row]) {
-        out[name] = { row: hit.row, label: catalog.byRow[hit.row].label, source: 'saved', confident: true };
+      e = savedEntryOf(catalog, hit);
+      if (e) {
+        out[name] = { row: e.row, label: e.label, source: 'saved', confident: true };
         continue;
       }
       m = matchProduct(name, catalog);
@@ -955,17 +1043,436 @@
     return { xml: xml2, keptRows: keep.length, removedRows: sheet.rows.length - keep.length, mapRow: mapRow };
   }
 
+  /* ══ 새 행 넣기 (새 품목 · 새 단량) ══════════════════════
+   * 양식에는 품목·단량 줄이 박혀 있어서, 양식에 없는 품목이나 없는 단량(g)은
+   * 줄을 새로 넣어야 한다. 엑셀에서 '행 삽입'을 하면 그 아래 모든 행 번호와 수식 참조,
+   * 병합 셀, 공유 수식, 메모가 함께 밀린다. 여기서도 똑같이 맞춘다.
+   */
+
+  /* 품목 블록(과일별 구간) 목록 — D열 '소계' 행까지를 한 블록으로 본다 */
+  function findBlocks(model, sst) {
+    var txt = function (c, r) { var cell = model.cells[c + r]; return s(cellText(cell, sst)); };
+    var maxRow = 0;
+    for (var ref in model.cells) { var sp = splitRef(ref); if (sp) maxRow = Math.max(maxRow, sp.row); }
+    var ends = [], r;
+    for (r = 1; r <= maxRow; r++) {
+      var d = txt('D', r), b = txt('B', r);
+      if (d === '소계' || /합계/.test(b)) ends.push({ row: r, name: b });
+    }
+    var out = [], prev = 0;
+    ends.forEach(function (e) {
+      out.push({ name: e.name, subtotalRow: e.row, firstRow: prev + 1, lastRow: e.row - 1 });
+      prev = e.row;
+    });
+    return out;
+  }
+
+  /* 수식 안의 행 번호를 민다(절대 표시 $ 는 그대로) */
+  function shiftFormulaRefs(text, atRow) {
+    return String(text).replace(/(\$?)([A-Z]{1,3})(\$?)(\d{1,7})/g, function (all, d1, col, d2, row) {
+      var r = parseInt(row, 10);
+      if (r >= atRow) r += 1;
+      return (d1 ? '$' : '') + col + (d2 ? '$' : '') + r;
+    });
+  }
+
+  function shiftRangeAttr(refText, atRow) {
+    var parts = String(refText).split(':');
+    var A = splitRef(parts[0]), B = splitRef(parts[1] || parts[0]);
+    if (!A || !B) return refText;
+    var aRow = A.row >= atRow ? A.row + 1 : A.row;
+    var bRow = B.row >= atRow ? B.row + 1 : B.row;
+    if (A.row < atRow && atRow <= B.row) bRow = B.row + 1;
+    return A.col + aRow + ':' + B.col + bRow;
+  }
+
+  /* moveRef: 칸 주소도 함께 밀지 (아래 행은 민다, 위 행은 수식 참조만 민다) */
+  function shiftCellXml(cellXml, atRow, p, moveRef) {
+    var openRe = new RegExp('^<' + p + 'c\\b([^>]*?)(/?)>');
+    var om = openRe.exec(cellXml);
+    if (!om) return cellXml;
+    var attrs = om[1], selfClose = om[2] === '/';
+    var a = parseAttrs(attrs);
+    var sp = a.r ? splitRef(a.r) : null;
+    if (!sp) return cellXml;
+    var newAttrs = attrs;
+    if (moveRef !== false && sp.row >= atRow) {
+      newAttrs = attrs.replace(/\br\s*=\s*"[^"]*"/, 'r="' + sp.col + (sp.row + 1) + '"');
+    }
+    if (selfClose) return '<' + p + 'c' + newAttrs + '/>';
+    var body = cellXml.slice(om[0].length, cellXml.lastIndexOf('</' + p + 'c>'));
+    var fRe = new RegExp('<' + p + 'f\\b([^>]*?)(?:/>|>([\\s\\S]*?)</' + p + 'f>)');
+    body = body.replace(fRe, function (all, fattrs, ftext) {
+      var na = fattrs.replace(/\bref\s*=\s*"([^"]+)"/, function (m0, r0) { return 'ref="' + shiftRangeAttr(r0, atRow) + '"'; });
+      if (ftext === undefined) return '<' + p + 'f' + na + '/>';
+      return '<' + p + 'f' + na + '>' + shiftFormulaRefs(ftext, atRow) + '</' + p + 'f>';
+    });
+    return '<' + p + 'c' + newAttrs + '>' + body + '</' + p + 'c>';
+  }
+
+  /* 시트 전체를 atRow 위에 한 줄 넣은 것처럼 민다 */
+  function shiftSheetForInsert(sheetXml, atRow) {
+    var p = sheetPrefix(sheetXml);
+    var rowRe = new RegExp('<' + p + 'row\\b([^>]*?)(?:/>|>([\\s\\S]*?)</' + p + 'row>)', 'g');
+    var cellRe = new RegExp('<' + p + 'c\\b[^>]*?(?:/>|>[\\s\\S]*?</' + p + 'c>)', 'g');
+    var out = '', last = 0, m;
+    while ((m = rowRe.exec(sheetXml))) {
+      out += sheetXml.slice(last, m.index);
+      last = rowRe.lastIndex;
+      var r = parseInt(parseAttrs(m[1]).r, 10);
+      if (r < atRow) {
+        /* 이 행은 그대로 둔다. 다만 아랫행을 가리키는 수식 참조는 민다. */
+        if (m[2] === undefined) { out += m[0]; continue; }
+        var upBody = m[2].replace(cellRe, function (cellXml) { return shiftCellXml(cellXml, atRow, p, false); });
+        out += '<' + p + 'row' + m[1] + '>' + upBody + '</' + p + 'row>';
+        continue;
+      }
+      var newAttrs = m[1].replace(/\br\s*=\s*"(\d+)"/, function (all, n) { return 'r="' + (parseInt(n, 10) + 1) + '"'; });
+      if (m[2] === undefined) { out += '<' + p + 'row' + newAttrs + '/>'; continue; }
+      var newBody = m[2].replace(cellRe, function (cellXml) { return shiftCellXml(cellXml, atRow, p); });
+      out += '<' + p + 'row' + newAttrs + '>' + newBody + '</' + p + 'row>';
+    }
+    out += sheetXml.slice(last);
+    out = out.replace(new RegExp('<' + p + 'mergeCell\\b[^>]*?ref="([^"]+)"', 'g'), function (all, ref) {
+      return all.replace('ref="' + ref + '"', 'ref="' + shiftRangeAttr(ref, atRow) + '"');
+    });
+    out = out.replace(new RegExp('<' + p + 'dimension\\b[^>]*?ref="([^"]+)"', 'g'), function (all, ref) {
+      var parts = ref.split(':'), B = splitRef(parts[1] || parts[0]);
+      if (!B || B.row < atRow) return all;
+      return all.replace('ref="' + ref + '"', 'ref="' + parts[0] + ':' + B.col + (B.row + 1) + '"');
+    });
+    return out;
+  }
+
+  function insertRowXml(sheetXml, atRow, newRowXml) {
+    var p = sheetPrefix(sheetXml);
+    var rowRe = new RegExp('<' + p + 'row\\b([^>]*?)(?:/>|>[\\s\\S]*?</' + p + 'row>)', 'g');
+    var m, index = -1;
+    while ((m = rowRe.exec(sheetXml))) {
+      if (parseInt(parseAttrs(m[1]).r, 10) > atRow) { index = m.index; break; }
+    }
+    if (index < 0) {
+      var cm = new RegExp('</' + p + 'sheetData>').exec(sheetXml);
+      index = cm ? cm.index : sheetXml.length;
+    }
+    return sheetXml.slice(0, index) + newRowXml + sheetXml.slice(index);
+  }
+
+  function cellXmlFor(p, ref, style, content) {
+    var attrs = ' r="' + ref + '"' + (style != null && style !== '' ? ' s="' + style + '"' : '');
+    if (!content) return '<' + p + 'c' + attrs + '/>';
+    if (content.f != null) {
+      return '<' + p + 'c' + attrs + (content.t ? ' t="' + content.t + '"' : '') +
+        '><' + p + 'f>' + encodeXml(content.f) + '</' + p + 'f></' + p + 'c>';
+    }
+    if (content.is != null) {
+      return '<' + p + 'c' + attrs + ' t="inlineStr"><' + p + 'is><' + p + 't xml:space="preserve">' +
+        encodeXml(content.is) + '</' + p + 't></' + p + 'is></' + p + 'c>';
+    }
+    return '<' + p + 'c' + attrs + '><' + p + 'v>' + fmtNum(content.v) + '</' + p + 'v></' + p + 'c>';
+  }
+
+  /* G~P 는 싱싱(Y~AH) + 바르미(AQ~AZ) 합계 */
+  var DAY_PAIRS = [['G', 'Y', 'AQ'], ['H', 'Z', 'AR'], ['I', 'AA', 'AS'], ['J', 'AB', 'AT'], ['K', 'AC', 'AU'],
+    ['L', 'AD', 'AV'], ['M', 'AE', 'AW'], ['N', 'AF', 'AX'], ['O', 'AG', 'AY'], ['P', 'AH', 'AZ']];
+  var DAY_PAIR_OF = {};
+  DAY_PAIRS.forEach(function (t) { DAY_PAIR_OF[t[0]] = t; });
+  function isInputDayCol(col) {
+    return /^(Y|Z|AA|AB|AC|AD|AE|AF|AG|AH|AQ|AR|AS|AT|AU|AV|AW|AX|AY|AZ)$/.test(col);
+  }
+
+  /* 원본 행 하나를 새 행 번호로 옮겨 적는다. contents[col] 이 있으면 그 칸만 새로 쓴다. */
+  function cloneRowXml(p, model, sst, sourceRow, newRow, contents) {
+    var src = null;
+    model.rows.forEach(function (r) { if (r.r === sourceRow) src = r; });
+    if (!src) return null;
+    var attrs = '', k;
+    for (k in src.attrs) { if (k === 'spans') continue; attrs += ' ' + k + '="' + (k === 'r' ? newRow : src.attrs[k]) + '"'; }
+    if (src.attrs.spans) attrs += ' spans="' + src.attrs.spans + '"';
+    var body = '';
+    src.cells.forEach(function (ref) {
+      var sp = splitRef(ref);
+      if (!sp) return;
+      var cell = model.cells[ref];
+      var style = cell && cell.attrs ? cell.attrs.s : null;
+      var newRef = sp.col + newRow;
+      var content = contents[sp.col] !== undefined ? contents[sp.col] : null;
+      if (content === undefined || content === null) {
+        /* 원본에 수식이 있고 입력칸(싱싱·바르미 요일)이 아니면 같은 모양으로 옮겨 적는다 */
+        if (cell && cell.f && cell.f.text && !isInputDayCol(sp.col)) {
+          content = { f: shiftFormula(cell.f.text, 0, newRow - sourceRow), t: cell.attrs.t === 'str' ? 'str' : '' };
+        } else content = null;
+      }
+      body += cellXmlFor(p, newRef, style, content);
+    });
+    return '<' + p + 'row' + attrs + '>' + body + '</' + p + 'row>';
+  }
+
+  /* 단량 행: 소계 위 마지막 숫자 단량 줄을 본떠 만든다 */
+  function pickGramSibling(model, sst, block) {
+    for (var r = block.subtotalRow - 1; r >= block.firstRow; r--) {
+      var c = model.cells['C' + r];
+      if (!c) continue;
+      var t = s(cellText(c, sst));
+      if (/^\d+(\.\d+)?$/.test(t)) return r;
+    }
+    return block.subtotalRow - 1;
+  }
+  function buildGramRowXml(p, model, sst, siblingRow, newRow, grams) {
+    var contents = { C: { v: grams }, U: { f: '+C' + newRow }, AM: { f: '+U' + newRow } };
+    DAY_PAIRS.forEach(function (t) { contents[t[0]] = { f: '+' + t[1] + newRow + '+' + t[2] + newRow }; });
+    for (var col in contents) if (col === 'C' || col === 'U' || col === 'AM') continue;
+    return cloneRowXml(p, model, sst, siblingRow, newRow, contents);
+  }
+
+  /* 기타 영역 품목 줄: 마지막 품목 줄(단위가 글자인 줄)을 본떠 만든다 */
+  function pickItemSibling(model, sst, beforeRow) {
+    var fallback = null;
+    for (var r = beforeRow - 1; r >= 250; r--) {
+      var c = model.cells['C' + r], g = model.cells['G' + r];
+      if (!c || !g || !g.f) continue;
+      var hasR = !!(model.cells['R' + r] && model.cells['R' + r].f);
+      if (!hasR) continue;
+      if (fallback == null) fallback = r;
+      var t = s(cellText(c, sst));
+      if (t && !/^\d+(\.\d+)?$/.test(t)) return r;
+    }
+    return fallback != null ? fallback : beforeRow - 1;
+  }
+  function buildItemRowXml(p, model, sst, siblingRow, newRow, item) {
+    var unit = s(item.unit);
+    var numericUnit = /^\d+(\.\d+)?$/.test(unit);
+    var contents = {
+      B: { is: s(item.name) },
+      C: numericUnit ? { v: parseFloat(unit) } : (unit ? { is: unit } : null),
+      T: { f: '+B' + newRow, t: 'str' },
+      U: unit ? { f: '+C' + newRow, t: numericUnit ? '' : 'str' } : null,
+      AL: { f: '+T' + newRow, t: 'str' },
+      AM: unit ? { f: '+U' + newRow, t: numericUnit ? '' : 'str' } : null,
+      Q: { f: 'SUM(G' + newRow + ':P' + newRow + ')' },
+      R: { f: 'E' + newRow + '+F' + newRow + '-Q' + newRow },
+      AI: { f: 'SUM(Y' + newRow + ':AH' + newRow + ')' },
+      AJ: { f: 'W' + newRow + '+X' + newRow + '-AI' + newRow },
+      BA: { f: 'SUM(AQ' + newRow + ':AZ' + newRow + ')' },
+      BB: { f: 'AO' + newRow + '+AP' + newRow + '-BA' + newRow }
+    };
+    DAY_PAIRS.forEach(function (t) { contents[t[0]] = { f: '+' + t[1] + newRow + '+' + t[2] + newRow }; });
+    return cloneRowXml(p, model, sst, siblingRow, newRow, contents);
+  }
+
+  /* 합계 묶음 ( … ) 안에 +X..*$C.. 항을 하나 더한다 */
+  function insertTermIntoSum(text, term) {
+    var open = text.indexOf('(');
+    if (open < 0) return null;
+    var depth = 0, i;
+    for (i = open; i < text.length; i++) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')') { depth--; if (depth === 0) break; }
+    }
+    if (depth !== 0 || i >= text.length) return null;
+    if (!/^\s*[*/]/.test(text.slice(i + 1))) return null;
+    return text.slice(0, i) + term + text.slice(i);
+  }
+
+  function setCellFormulaText(sheetXml, ref, text) {
+    var p = sheetPrefix(sheetXml);
+    var cellRe = new RegExp('<' + p + 'c\\b([^>]*?)(?:/>|>([\\s\\S]*?)</' + p + 'c>)', 'g');
+    var m;
+    while ((m = cellRe.exec(sheetXml))) {
+      var a = parseAttrs(m[1]);
+      if (a.r !== ref) continue;
+      var body = m[2] || '';
+      var fRe = new RegExp('(<' + p + 'f\\b[^>]*>)[\\s\\S]*?(</' + p + 'f>)');
+      if (!fRe.test(body)) return sheetXml;
+      var newBody = body.replace(fRe, function (all, o, c) { return o + encodeXml(text) + c; });
+      return sheetXml.slice(0, m.index) + '<' + p + 'c' + m[1] + '>' + newBody + '</' + p + 'c>' + sheetXml.slice(cellRe.lastIndex);
+    }
+    return sheetXml;
+  }
+
+  /* 새 단량 줄을 넣은 뒤 그 과일 블록의 소계 수식을 고친다 */
+  function patchSubtotalForInsert(sheetXml, sst, blockName, newRow) {
+    var model = parseSheet(sheetXml);
+    var blocks = findBlocks(model, sst);
+    var b = null, i;
+    for (i = 0; i < blocks.length; i++) {
+      if (blocks[i].name !== blockName) continue;
+      if (newRow >= blocks[i].firstRow && newRow < blocks[i].subtotalRow) { b = blocks[i]; break; }
+    }
+    if (!b) return sheetXml;
+    var texts = {};
+    ['F', 'X', 'AP'].forEach(function (col) {
+      var cell = model.cells[col + b.subtotalRow];
+      if (!cell || !cell.f || !cell.f.text) return;
+      var re = new RegExp(col + '\\d+\\s*:\\s*' + col + '\\d+');
+      if (!re.test(cell.f.text)) return;
+      texts[col + b.subtotalRow] = cell.f.text.replace(re, col + b.firstRow + ':' + col + (b.subtotalRow - 1));
+    });
+    ['Y', 'Z', 'AA', 'AB', 'AC', 'AD', 'AE', 'AF', 'AG', 'AH',
+      'AQ', 'AR', 'AS', 'AT', 'AU', 'AV', 'AW', 'AX', 'AY', 'AZ'].forEach(function (col) {
+      var ref = col + b.subtotalRow, cell = model.cells[ref];
+      if (!cell || !cell.f || !cell.f.text) return;
+      var t = insertTermIntoSum(cell.f.text, '+' + col + newRow + '*$C' + newRow);
+      if (t == null) return;
+      texts[ref] = t;
+    });
+    var xml = sheetXml;
+    for (var ref in texts) xml = setCellFormulaText(xml, ref, texts[ref]);
+    return xml;
+  }
+
+  /* ══ 새 행 계획 적용 ═════════════════════════════════════
+   * additions = { items:[{key,name,unit}], grams:[{key,fruit,grams}] }
+   * → { sheetXml, catalog, inserts, rowMap, inverse, byKey, itemRows, gramRows, warnings }
+   */
+  function expandAdditions(sheetXml, sst, additions) {
+    additions = additions || {};
+    var itemDefs = additions.items || [], gramDefs = additions.grams || [];
+    var res = { sheetXml: sheetXml, inserts: [], byKey: {}, itemRows: {}, gramRows: {}, warnings: [] };
+    var model = parseSheet(sheetXml);
+    var blocks = findBlocks(model, sst);
+    var ops = [], seenGram = {};
+    gramDefs.forEach(function (g, i) {
+      var id = g.fruit + '|' + g.grams;
+      if (seenGram[id]) return;
+      seenGram[id] = 1;
+      var blk = null;
+      for (var k = 0; k < blocks.length; k++) {
+        if (blocks[k].name === g.fruit && !/합계/.test(blocks[k].name) && blocks[k].lastRow >= blocks[k].firstRow) { blk = blocks[k]; break; }
+      }
+      if (!blk) { res.warnings.push(g.fruit + ' 품목 블록을 찾지 못했습니다'); return; }
+      ops.push({ kind: 'gram', id: id, atRow: blk.subtotalRow, block: blk, grams: g.grams, order: i });
+    });
+    var itemStart = blocks.length ? blocks[blocks.length - 1].subtotalRow + 1 : 341;
+    itemDefs.forEach(function (it, i) {
+      ops.push({ kind: 'item', id: it.key, atRow: itemStart, item: it, order: i });
+    });
+
+    if (!ops.length) {
+      var c0 = buildCatalog(model, sst);
+      c0.byBaseRow = {};
+      c0.entries.forEach(function (e) { e.baseRow = e.row; c0.byBaseRow[e.row] = e; });
+      res.catalog = c0; res.model = model; res.rowMap = {};
+      return res;
+    }
+
+    ops.sort(function (a, b) { return b.atRow - a.atRow || b.order - a.order; });
+    ops.forEach(function (op, idx) { op.finalRow = op.atRow + (ops.length - 1 - idx); });
+
+    var xml = sheetXml, p0 = sheetPrefix(sheetXml);
+    ops.forEach(function (op) {
+      if (op.kind === 'gram') {
+        var sib = pickGramSibling(model, sst, op.block);
+        var rowXml = buildGramRowXml(p0, model, sst, sib, op.atRow, op.grams);
+        xml = shiftSheetForInsert(xml, op.atRow);
+        xml = insertRowXml(xml, op.atRow, rowXml);
+        xml = patchSubtotalForInsert(xml, sst, op.block.name, op.atRow);
+      } else {
+        var sib2 = pickItemSibling(model, sst, itemStart);
+        var rowXml2 = buildItemRowXml(p0, model, sst, sib2, op.atRow, op.item);
+        xml = shiftSheetForInsert(xml, op.atRow);
+        xml = insertRowXml(xml, op.atRow, rowXml2);
+      }
+      res.inserts.push({ atRow: op.atRow, kind: op.kind, finalRow: op.finalRow,
+        name: op.item ? op.item.name : null, unit: op.item ? op.item.unit : null,
+        fruit: op.block ? op.block.name : null, grams: op.kind === 'gram' ? op.grams : null });
+    });
+
+    /* 양식 기준 행 → 새 행 번호 */
+    var insertsAt = res.inserts.map(function (x) { return x.atRow; });
+    var rowMap = {}, inverse = {};
+    model.rows.forEach(function (row) {
+      var shift = 0;
+      insertsAt.forEach(function (at) { if (at <= row.r) shift++; });
+      rowMap[row.r] = row.r + shift;
+      inverse[row.r + shift] = row.r;
+    });
+
+    var finalModel = parseSheet(xml);
+    var cat = buildCatalog(finalModel, sst);
+    cat.byBaseRow = {};
+    cat.entries.forEach(function (e) {
+      var base = inverse[e.row];
+      e.baseRow = base == null ? null : base;
+      if (e.baseRow != null) cat.byBaseRow[e.baseRow] = e;
+    });
+
+    ops.forEach(function (op) {
+      var e = cat.byRow[op.finalRow];
+      if (op.kind === 'item') {
+        if (e) { res.itemRows[op.id] = op.finalRow; res.byKey[op.id] = { row: op.finalRow, kind: 'item', label: e.label }; }
+        else res.warnings.push('새 품목 행을 찾지 못했습니다: ' + op.item.name);
+      } else {
+        res.gramRows[op.id] = op.finalRow;
+      }
+    });
+    gramDefs.forEach(function (g) {
+      var id = g.fruit + '|' + g.grams;
+      if (res.gramRows[id] == null) return;
+      var e2 = cat.byRow[res.gramRows[id]];
+      res.byKey[g.key] = { row: res.gramRows[id], kind: 'gram', fruit: g.fruit, grams: g.grams, label: e2 ? e2.label : '' };
+    });
+    res.sheetXml = xml;
+    res.catalog = cat; res.model = finalModel; res.rowMap = rowMap; res.inverse = inverse;
+    return res;
+  }
+
+  /* 메모(comments)·메모 도형을 행 삽입에 맞춰 민다 */
+  function shiftComments(xml, inserts) {
+    if (!xml || !inserts || !inserts.length) return xml;
+    var at = inserts.map(function (x) { return x.atRow; }).sort(function (a, b) { return a - b; });
+    var countTo = function (baseRow) {
+      var n = 0;
+      at.forEach(function (a) { if (a <= baseRow) n++; });
+      return n;
+    };
+    var out = xml.replace(/(<(?:[A-Za-z0-9]+:)?comment\b[^>]*?ref=")([^"]+)(")/g, function (all, head, ref, tail) {
+      var parts = ref.split(':').map(function (x) {
+        var sp = splitRef(x);
+        return sp ? sp.col + (sp.row + countTo(sp.row)) : x;
+      });
+      return head + parts.join(':') + tail;
+    });
+    out = out.replace(/(<(?:[A-Za-z0-9]+:)?Anchor>)([^<]*)(<\/(?:[A-Za-z0-9]+:)?Anchor>)/g, function (all, head, inner, tail) {
+      var v = inner.split(',');
+      if (v.length < 8) return all;
+      [2, 6].forEach(function (i) {
+        var n = parseInt(v[i], 10);
+        var pad = (/^\s*/.exec(v[i]) || [''])[0];
+        if (isFinite(n)) v[i] = pad + (n + countTo(n + 1));
+      });
+      return head + v.join(',') + tail;
+    });
+    out = out.replace(/(<(?:[A-Za-z0-9]+:)?Row>)(\d+)(<\/(?:[A-Za-z0-9]+:)?Row>)/g, function (all, head, n, tail) {
+      var row0 = parseInt(n, 10);
+      return head + (row0 + countTo(row0 + 1)) + tail;
+    });
+    return out;
+  }
+
   /* ══ ZIP 조립 (JSZip 주입) ═══════════════════════════════ */
   var SHEET_PATH = 'xl/worksheets/sheet1.xml';
 
-  async function buildFull(JSZip, templateBytes, inputs) {
+  /* opts.sheetXml: 새 품목·새 단량 행을 이미 넣은 시트 XML (없으면 양식 그대로)
+   * opts.inserts : 넣은 행 위치 [{atRow}] — 메모(주석)를 같이 민다
+   */
+  async function buildFull(JSZip, templateBytes, inputs, opts) {
+    opts = opts || {};
     var zip = await JSZip.loadAsync(templateBytes);
-    var sheetXml = await zip.file(SHEET_PATH).async('string');
+    var sheetXml = opts.sheetXml || await zip.file(SHEET_PATH).async('string');
     var sstXml = zip.file('xl/sharedStrings.xml') ? await zip.file('xl/sharedStrings.xml').async('string') : '';
     var sst = parseSharedStrings(sstXml);
     var patched = patchSheetForInputs(sheetXml, inputs);
     patched = refreshCachedValues(patched, sst);
     zip.file(SHEET_PATH, patched);
+    if (opts.inserts && opts.inserts.length) {
+      if (zip.file('xl/comments1.xml')) {
+        zip.file('xl/comments1.xml', shiftComments(await zip.file('xl/comments1.xml').async('string'), opts.inserts));
+      }
+      if (zip.file('xl/drawings/vmlDrawing1.vml')) {
+        zip.file('xl/drawings/vmlDrawing1.vml', shiftComments(await zip.file('xl/drawings/vmlDrawing1.vml').async('string'), opts.inserts));
+      }
+    }
     if (zip.file('xl/workbook.xml')) {
       var wbXml = await zip.file('xl/workbook.xml').async('string');
       zip.file('xl/workbook.xml', ensureFullCalc(wbXml));
@@ -973,9 +1480,10 @@
     return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
   }
 
-  async function buildSummary(JSZip, templateBytes, inputs) {
+  async function buildSummary(JSZip, templateBytes, inputs, opts) {
+    opts = opts || {};
     var zip = await JSZip.loadAsync(templateBytes);
-    var sheetXml = await zip.file(SHEET_PATH).async('string');
+    var sheetXml = opts.sheetXml || await zip.file(SHEET_PATH).async('string');
     var sstXml = zip.file('xl/sharedStrings.xml') ? await zip.file('xl/sharedStrings.xml').async('string') : '';
     var sst = parseSharedStrings(sstXml);
     var patched = patchSheetForInputs(sheetXml, inputs);
@@ -1007,7 +1515,11 @@
     /* 품목 · 매칭 */
     buildCatalog: buildCatalog, matchProduct: matchProduct, resolveProducts: resolveProducts,
     normName: normName, gramsInName: gramsInName, variantInName: variantInName, mapKey: mapKey, labelOf: labelOf,
-    nameCores: nameCores, nameScore: nameScore,
+    nameCores: nameCores, nameScore: nameScore, parseUnitSpec: parseUnitSpec, compositeMarkers: compositeMarkers,
+    /* 새 행(품목 · 단량) */
+    findBlocks: findBlocks, shiftSheetForInsert: shiftSheetForInsert, insertRowXml: insertRowXml,
+    expandAdditions: expandAdditions, patchSubtotalForInsert: patchSubtotalForInsert,
+    shiftComments: shiftComments, buildGramRowXml: buildGramRowXml, buildItemRowXml: buildItemRowXml,
     /* 계산 */
     makeInputs: makeInputs, dayCell: dayCell, isAgency: isAgency, DAY_COLS: DAY_COLS,
     /* 파일 만들기 */
