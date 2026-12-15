@@ -465,6 +465,18 @@
     if (/[（(]\s*통\s*[)）]/.test(text)) return '통';
     return '';
   }
+  /* 손질 표현은 과일 이름이 아니라 그 앞뒤에 붙는 말이다.
+   *  '조각배' → '배', '깐오렌지' → '오렌지', '홍시(그대로)' → '홍시'
+   *  생산개요의 품목 이름에는 '조각'·'그대로'가 D열(조각/통/그대로)로만 붙으므로,
+   *  상품명에서 이것을 떼어 낸 이름으로도 견줘 본다. ('조각과일'처럼 다른 말에 붙은 경우를
+   *  망치지 않도록 뗀 이름과 뗀 채로 둔 이름을 모두 견주어 높은 쪽을 쓴다)
+   */
+  var PREP_WORDS = /조각|그대로|깐/g;
+  function nameCores(t) {
+    var core = normName(t);
+    var bare = core.replace(PREP_WORDS, '');
+    return bare && bare !== core ? [core, bare] : [core];
+  }
 
   /* 생산개요 시트 → 품목 행 목록
    * 시트 구조: 품목 블록의 이름은 블록 끝(소계 행) B열에 있고, '도시락/모듬'처럼
@@ -540,19 +552,17 @@
   }
 
   function matchProduct(name, catalog) {
-    var core = normName(name), grams = gramsInName(name), variant = variantInName(name);
+    var core = normName(name), cores = nameCores(name), grams = gramsInName(name), variant = variantInName(name);
     var best = [], i, e, score, nn;
     for (i = 0; i < catalog.entries.length; i++) {
       e = catalog.entries[i];
       if (grams != null && e.weight != null && Math.abs(e.weight - grams) > 0.001) continue;
       if (grams != null && e.weight == null && e.unit && !/^(g|그램)$/.test(e.unit)) continue;
+      /* 상품명에 단량이 있는데 이름만 있고 단량·단위가 없는 품목줄(빈 C열)은 고를 수 없다 */
+      if (grams != null && e.weight == null && !e.unit) continue;
       nn = e.norm;
-      score = dice(core, nn);
-      if (core && nn && core === nn) score = 1;
-      /* 상품명은 앞머리가 그 품목을 가장 잘 가리킨다: '애플망고다이스' → '애플 다이스' */
-      else if (core && nn && core.slice(0, 2) === nn.slice(0, 2)) score += 0.3;
-      else if (core && nn && core.indexOf(nn) === 0) score += 0.1;
-      else if (core && nn && core.indexOf(nn) > 0) score += 0.05;
+      score = 0;
+      for (var ci = 0; ci < cores.length; ci++) score = Math.max(score, nameScore(cores[ci], nn));
       if (variant && e.variant === variant) score += 0.08;
       if (variant && e.variant && e.variant !== variant) score -= 0.25;
       if (grams != null && e.weight != null) score += 0.05;
@@ -561,7 +571,20 @@
     best.sort(function (x, y) { return y.score - x.score || x.entry.row - y.entry.row; });
     var top = best[0] || null, second = best[1] || null;
     var confident = !!top && top.score >= 0.6 && (!second || top.score - second.score > 0.03);
-    return { best: top, second: second, confident: confident, grams: grams, variant: variant, norm: core };
+    return { best: top, second: second, confident: confident, grams: grams, variant: variant, norm: core, cores: cores };
+  }
+
+  /* 상품명 한 갈래와 품목 이름의 점수 (0~1)
+   *  상품명은 앞머리가 그 품목을 가장 잘 가리킨다: '애플망고다이스' → '애플 다이스'
+   */
+  function nameScore(core, nn) {
+    if (!core || !nn) return 0;
+    if (core === nn) return 1;
+    var score = dice(core, nn);
+    if (core.slice(0, 2) === nn.slice(0, 2)) score += 0.3;
+    else if (core.indexOf(nn) === 0) score += 0.1;
+    else if (core.indexOf(nn) > 0) score += 0.05;
+    return score;
   }
 
   function mapKey(name) {
@@ -984,6 +1007,7 @@
     /* 품목 · 매칭 */
     buildCatalog: buildCatalog, matchProduct: matchProduct, resolveProducts: resolveProducts,
     normName: normName, gramsInName: gramsInName, variantInName: variantInName, mapKey: mapKey, labelOf: labelOf,
+    nameCores: nameCores, nameScore: nameScore,
     /* 계산 */
     makeInputs: makeInputs, dayCell: dayCell, isAgency: isAgency, DAY_COLS: DAY_COLS,
     /* 파일 만들기 */
