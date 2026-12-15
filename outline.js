@@ -1313,12 +1313,204 @@
       var ref = col + b.subtotalRow, cell = model.cells[ref];
       if (!cell || !cell.f || !cell.f.text) return;
       var t = insertTermIntoSum(cell.f.text, '+' + col + newRow + '*$C' + newRow);
+      if (t == null) {
+        /* 범위만 더하는 소계(SUM(Y148:Y154)) 는 범위 끝을 한 줄 늘린다 */
+        var re2 = new RegExp(col + '(\\d+)\\s*:\\s*' + col + '(\\d+)');
+        var m2 = re2.exec(cell.f.text);
+        if (m2 && parseInt(m2[2], 10) === b.subtotalRow - 1) {
+          t = cell.f.text.replace(re2, col + m2[1] + ':' + col + newRow);
+        }
+      }
       if (t == null) return;
       texts[ref] = t;
     });
     var xml = sheetXml;
     for (var ref in texts) xml = setCellFormulaText(xml, ref, texts[ref]);
     return xml;
+  }
+
+  /* ══ 새 단량 줄을 상단 작업량·총계 수식에도 넣는다 ════════
+   * 생산개요 위쪽의 작업량(벌크·용기·kg·박스수)·총계 칸은 과일 블록의 단량 줄을
+   *   - 범위로 더하거나      SUM(Y39:Y47)          → Y34
+   *   - 낱개로 더한다        +Y48, +Y114*1.5       → Y38, Y35
+   * 새 단량 줄을 넣어도 이 수식들은 블록 안만 고쳐서는 새 줄을 모른다.
+   * 그래서 새 줄을 넣은 과일 블록의 기존 단량 줄이 들어 있는 항마다 새 줄도 똑같이 넣는다.
+   *   범위가 삽입 지점까지 이어지면   SUM(Y39:Y47) → SUM(Y39:Y48)
+   *   그렇지 않으면 항을 덧붙인다      …+SUM(Y119:Y121) → …+SUM(Y119:Y121)+Y123
+   *   낱개 항은 곱수를 그대로 따라간다  +Y115*2 → +Y115*2+Y118*2
+   * Y·AQ열이 shared 수식의 주인이므로 주인 칸만 고치면 Z~AH·AR~BB 는 따라 움직인다.
+   */
+  function isGramRow(model, sst, row) {
+    var c = model.cells['C' + row];
+    var cTxt = c ? s(cellText(c, sst)) : '';
+    if (!cTxt) return false;
+    if (/모듬/.test(cTxt)) return false;
+    if (/^(?:1000(?:\.0+)?|kg|킬로)$/i.test(cTxt)) return false;          /* kg 줄 */
+    if (/^\d+(?:\.\d+)?\s*(?:g|그램)?$/i.test(cTxt)) return parseFloat(cTxt) !== 1000;
+    if (/\d+\s*(?:g|그램)(?![가-힣a-zA-Z])/i.test(cTxt)) return true;     /* 40g(개)·50g/개 */
+    var d = model.cells['D' + row];
+    var dTxt = d ? s(cellText(d, sst)) : '';
+    return /\d+\s*(?:g|그램)(?![가-힣a-zA-Z])/i.test(dTxt);               /* C '10k' · D '55g' */
+  }
+
+  /* 수식을 +·- 로 이어진 항으로 나눈다 (괄호 안은 나누지 않는다) */
+  function splitSumTerms(text) {
+    var t = String(text).replace(/^=/, '').replace(/^\+/, '');
+    var depth = 0, start = 0, sign = '+', out = [], i, ch;
+    for (i = 0; i < t.length; i++) {
+      ch = t[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      else if (depth === 0 && (ch === '+' || ch === '-')) {
+        out.push({ sign: sign, text: t.slice(start, i) });
+        sign = ch; start = i + 1;
+      }
+    }
+    out.push({ sign: sign, text: t.slice(start) });
+    return out;
+  }
+
+  /* C·D열에서 단량(g) 숫자를 읽는다 — 못 읽으면 null */
+  function gramValueOf(model, sst, row) {
+    var c = model.cells['C' + row];
+    var cTxt = c ? s(cellText(c, sst)) : '';
+    var m = /^(\d+(?:\.\d+)?)\s*(?:g|그램)?$/i.exec(cTxt);
+    if (m && parseFloat(m[1]) !== 1000) return parseFloat(m[1]);
+    m = /(\d+(?:\.\d+)?)\s*(?:g|그램)(?![가-힣a-zA-Z])/i.exec(cTxt);
+    if (m) return parseFloat(m[1]);
+    var d = model.cells['D' + row];
+    var dTxt = d ? s(cellText(d, sst)) : '';
+    m = /(\d+(?:\.\d+)?)\s*(?:g|그램)(?![가-힣a-zA-Z])/i.exec(dTxt);
+    return m ? parseFloat(m[1]) : null;
+  }
+
+  function extendWorkVolumeForInsert(sheetXml, sst, blockName, newRow, grams) {
+    var res = { xml: sheetXml, changes: [], warnings: [] };
+    var model = parseSheet(sheetXml);
+    var blocks = findBlocks(model, sst);
+    var block = null, i, r;
+    for (i = 0; i < blocks.length; i++) {
+      if (blocks[i].name !== blockName) continue;
+      if (newRow > blocks[i].firstRow && newRow < blocks[i].subtotalRow) { block = blocks[i]; break; }
+    }
+    if (!block) {
+      res.warnings.push(blockName + ' 블록에서 새 단량 행(' + newRow + '행)을 찾지 못해 상단 작업량을 고치지 못했습니다');
+      return res;
+    }
+    /* 본뜰 줄: 같은 블록의 기존 단량 줄 (kg·모듬 줄은 단량이 아니다) */
+    var pattern = {}, gramCount = 0, r;
+    for (r = block.firstRow; r < block.subtotalRow; r++) {
+      if (r === newRow) continue;
+      if (isGramRow(model, sst, r)) { pattern[r] = gramValueOf(model, sst, r); gramCount++; }
+    }
+    if (!gramCount) {
+      for (r = block.firstRow; r < block.subtotalRow; r++) {
+        if (r !== newRow && model.cells['C' + r]) pattern[r] = gramValueOf(model, sst, r);
+      }
+      if (!Object.keys(pattern).length) return res;
+      res.warnings.push(blockName + ' 블록에 본뜰 단량 줄이 없어 데이터 줄을 기준으로 삼았습니다');
+    }
+    var want = typeof grams === 'number' && isFinite(grams) ? grams : null;
+
+    /* 볼 수식 줄: 위쪽 요약(1~38행)과 냉동 요약(계·벌크·용기·kg 줄). 데이터 줄은 보지 않는다. */
+    var cand = {};
+    for (var cr = 1; cr <= 38; cr++) cand[cr] = 1;
+    if (block.subtotalRow > 200) {
+      var maxRow2 = 0, rr2;
+      for (var rf in model.cells) { var spf = splitRef(rf); if (spf && spf.row > maxRow2) maxRow2 = spf.row; }
+      var cTxtAt = function (r) { var c = model.cells['C' + r]; return c ? s(cellText(c, sst)) : ''; };
+      var runAt = null;
+      for (rr2 = 200; rr2 < maxRow2 && runAt == null; rr2++) {
+        if (cTxtAt(rr2) === '계' && cTxtAt(rr2 + 1) === '벌크' && cTxtAt(rr2 + 2) === '용기' && cTxtAt(rr2 + 3) === 'kg') runAt = rr2;
+      }
+      if (runAt != null) { for (rr2 = runAt - 4; rr2 <= runAt + 3; rr2++) cand[rr2] = 1; }
+      else { for (rr2 = 1; rr2 < newRow; rr2++) cand[rr2] = 1; }
+    }
+
+    var texts = {};
+    for (var ri = 0; ri < model.rows.length; ri++) {
+      var rowInfo = model.rows[ri];
+      if (!cand[rowInfo.r] || rowInfo.r >= newRow) continue;
+      for (var ci = 0; ci < rowInfo.cells.length; ci++) {
+        var ref = rowInfo.cells[ci];
+        var cell = model.cells[ref];
+        if (!cell || !cell.f || !cell.f.text) continue;
+        var sp = splitRef(ref);
+        if (!sp) continue;
+        var terms = splitSumTerms(cell.f.text);
+        var edited = editOneFormula(terms, sp.col, pattern, newRow, want, ref, res.warnings);
+        if (edited != null) texts[ref] = edited.text;
+        if (edited != null && edited.changes.length) res.changes = res.changes.concat(edited.changes);
+      }
+    }
+    var xml = sheetXml;
+    for (var ref2 in texts) xml = setCellFormulaText(xml, ref2, texts[ref2]);
+    res.xml = xml;
+    return res;
+  }
+
+  /* 수식 하나를 고친다. 본뜰 줄을 감싸는 항만 새 줄로 늘리거나 덧붙인다.
+   *  → { text, changes } 또는 고칠 것이 없으면 null
+   */
+  function editOneFormula(terms, col, pattern, newRow, want, ref, warnings) {
+    var i, REF = /(\$?)([A-Z]{1,3})(\$?)(\d{1,7})(?::(\$?)([A-Z]{1,3})(\$?)(\d{1,7}))?/g;
+
+    /* 1) 이 수식이 참조하는 본뜰 줄 중 새 단량과 가장 가까운(g 차이) 줄을 고른다 */
+    var rep = null, repGap = Infinity;
+    for (i = 0; i < terms.length; i++) {
+      REF.lastIndex = 0;
+      var m0;
+      while ((m0 = REF.exec(terms[i].text))) {
+        if (m0[2] !== col) continue;                        /* 같은 열끼리 더하는 항만 */
+        var f0 = parseInt(m0[4], 10), t0 = m0[6] ? parseInt(m0[8], 10) : f0;
+        for (var rr0 = Math.min(f0, t0); rr0 <= Math.max(f0, t0); rr0++) {
+          if (!(rr0 in pattern)) continue;
+          var gv = pattern[rr0];
+          var gap = (gv == null || want == null) ? Infinity : Math.abs(gv - want);
+          if (rep == null || gap < repGap || (gap === repGap && rr0 > rep)) { rep = rr0; repGap = gap; }
+        }
+      }
+    }
+    if (rep == null) return null;
+
+    /* 2) 그 줄을 감싸는 항을 새 줄로 늘리거나(범위) 덧붙인다(낱개) */
+    var outTerms = [], changes = [], touched = false;
+    for (i = 0; i < terms.length; i++) {
+      var body = terms[i].text, edits = [], adds = [], m;
+      REF.lastIndex = 0;
+      while ((m = REF.exec(body))) {
+        if (m[2] !== col) continue;
+        var from = parseInt(m[4], 10), to = m[6] ? parseInt(m[8], 10) : from;
+        if (rep < Math.min(from, to) || rep > Math.max(from, to)) continue;
+        var rest = body.slice(REF.lastIndex);
+        if (/^\s*\//.test(rest)) { warnings.push(ref + ' 의 나눗셈 항은 손대지 않았습니다'); continue; }
+        if (terms[i].sign !== '+') { warnings.push(ref + ' 의 빼기 항은 손대지 않았습니다'); continue; }
+        if (m[6] && to === newRow - 1) {
+          /* 범위 끝이 삽입 지점 바로 앞: 범위만 한 줄 늘린다 */
+          edits.push({ start: m.index, end: REF.lastIndex,
+            text: m[0].replace(/(\$?[A-Z]{1,3}\$?)(\d+)$/, function (all, c1) { return c1 + newRow; }) });
+          continue;
+        }
+        var mm = /^\s*(\*\s*(?:\$?[A-Z]{1,3}\$?\d+|\d+(?:\.\d+)?))/.exec(rest);
+        adds.push('+' + col + newRow + (mm ? mm[1].replace(/\s+/g, '') : ''));
+      }
+      if (edits.length) {
+        for (var e2 = edits.length - 1; e2 >= 0; e2--) {
+          body = body.slice(0, edits[e2].start) + edits[e2].text + body.slice(edits[e2].end);
+        }
+        touched = true;
+        changes.push({ ref: ref, kind: 'range', to: newRow, sibling: rep });
+      }
+      var fresh = [];
+      adds.forEach(function (a) { if (fresh.indexOf(a) < 0) fresh.push(a); });
+      if (fresh.length) {
+        body += fresh.join('');
+        touched = true;
+        fresh.forEach(function (a) { changes.push({ ref: ref, kind: 'cell', add: a, sibling: rep }); });
+      }
+      outTerms.push((i === 0 ? '' : terms[i].sign) + body);
+    }
+    return touched ? { text: outTerms.join(''), changes: changes } : null;
   }
 
   /* ══ 새 행 계획 적용 ═════════════════════════════════════
@@ -1367,6 +1559,11 @@
         xml = shiftSheetForInsert(xml, op.atRow);
         xml = insertRowXml(xml, op.atRow, rowXml);
         xml = patchSubtotalForInsert(xml, sst, op.block.name, op.atRow);
+        /* 소계뿐 아니라 상단 작업량·총계 수식에도 새 단량 줄을 넣는다 */
+        var ext = extendWorkVolumeForInsert(xml, sst, op.block.name, op.atRow, op.grams);
+        xml = ext.xml;
+        res.workVolume = (res.workVolume || []).concat(ext.changes);
+        if (ext.warnings.length) res.warnings = res.warnings.concat(ext.warnings);
       } else {
         var sib2 = pickItemSibling(model, sst, itemStart);
         var rowXml2 = buildItemRowXml(p0, model, sst, sib2, op.atRow, op.item);
@@ -1519,6 +1716,7 @@
     /* 새 행(품목 · 단량) */
     findBlocks: findBlocks, shiftSheetForInsert: shiftSheetForInsert, insertRowXml: insertRowXml,
     expandAdditions: expandAdditions, patchSubtotalForInsert: patchSubtotalForInsert,
+    isGramRow: isGramRow, splitSumTerms: splitSumTerms, extendWorkVolumeForInsert: extendWorkVolumeForInsert,
     shiftComments: shiftComments, buildGramRowXml: buildGramRowXml, buildItemRowXml: buildItemRowXml,
     /* 계산 */
     makeInputs: makeInputs, dayCell: dayCell, isAgency: isAgency, DAY_COLS: DAY_COLS,
