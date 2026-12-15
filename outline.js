@@ -1412,7 +1412,29 @@
     }
     var want = typeof grams === 'number' && isFinite(grams) ? grams : null;
 
-    /* 볼 수식 줄: 위쪽 요약(1~38행)과 냉동 요약(계·벌크·용기·kg 줄). 데이터 줄은 보지 않는다. */
+    /* 수식을 훑는 두 가지 범위 — ① 위쪽 요약(1~38행)과 냉동 요약(계·벌크·용기·kg 줄)
+     *  ② 그래도 못 찾으면 새 줄 위 모든 수식 (다른 모양의 양식을 올렸을 때의 안전망)
+     */
+    function scan(cand) {
+      var texts = {}, changes = [];
+      for (var ri = 0; ri < model.rows.length; ri++) {
+        var rowInfo = model.rows[ri];
+        if (!cand[rowInfo.r] || rowInfo.r >= newRow) continue;
+        for (var ci = 0; ci < rowInfo.cells.length; ci++) {
+          var ref = rowInfo.cells[ci];
+          var cell = model.cells[ref];
+          if (!cell || !cell.f || !cell.f.text) continue;
+          var sp = splitRef(ref);
+          if (!sp) continue;
+          var edited = editOneFormula(splitSumTerms(cell.f.text), sp.col, pattern, newRow, want, ref, res.warnings);
+          if (edited == null) continue;
+          texts[ref] = edited.text;
+          changes = changes.concat(edited.changes);
+        }
+      }
+      return { texts: texts, changes: changes };
+    }
+
     var cand = {};
     for (var cr = 1; cr <= 38; cr++) cand[cr] = 1;
     if (block.subtotalRow > 200) {
@@ -1424,28 +1446,21 @@
         if (cTxtAt(rr2) === '계' && cTxtAt(rr2 + 1) === '벌크' && cTxtAt(rr2 + 2) === '용기' && cTxtAt(rr2 + 3) === 'kg') runAt = rr2;
       }
       if (runAt != null) { for (rr2 = runAt - 4; rr2 <= runAt + 3; rr2++) cand[rr2] = 1; }
-      else { for (rr2 = 1; rr2 < newRow; rr2++) cand[rr2] = 1; }
     }
 
-    var texts = {};
-    for (var ri = 0; ri < model.rows.length; ri++) {
-      var rowInfo = model.rows[ri];
-      if (!cand[rowInfo.r] || rowInfo.r >= newRow) continue;
-      for (var ci = 0; ci < rowInfo.cells.length; ci++) {
-        var ref = rowInfo.cells[ci];
-        var cell = model.cells[ref];
-        if (!cell || !cell.f || !cell.f.text) continue;
-        var sp = splitRef(ref);
-        if (!sp) continue;
-        var terms = splitSumTerms(cell.f.text);
-        var edited = editOneFormula(terms, sp.col, pattern, newRow, want, ref, res.warnings);
-        if (edited != null) texts[ref] = edited.text;
-        if (edited != null && edited.changes.length) res.changes = res.changes.concat(edited.changes);
-      }
+    var pass = scan(cand);
+    if (!pass.changes.length) {
+      var allRows = {};
+      for (var ar = 1; ar < newRow; ar++) allRows[ar] = 1;
+      var wide = scan(allRows);
+      if (wide.changes.length) pass = wide;
+      else res.warnings.push(blockName + ' 단량 줄이 위쪽 작업량·총계 수식에 없어 새 줄도 넣지 않았습니다');
     }
+
     var xml = sheetXml;
-    for (var ref2 in texts) xml = setCellFormulaText(xml, ref2, texts[ref2]);
+    for (var ref2 in pass.texts) xml = setCellFormulaText(xml, ref2, pass.texts[ref2]);
     res.xml = xml;
+    res.changes = pass.changes;
     return res;
   }
 
