@@ -1398,7 +1398,7 @@
       return res;
     }
     /* 본뜰 줄: 같은 블록의 기존 단량 줄 (kg·모듬 줄은 단량이 아니다) */
-    var pattern = {}, gramCount = 0, r;
+    var pattern = {}, gramCount = 0;
     for (r = block.firstRow; r < block.subtotalRow; r++) {
       if (r === newRow) continue;
       if (isGramRow(model, sst, r)) { pattern[r] = gramValueOf(model, sst, r); gramCount++; }
