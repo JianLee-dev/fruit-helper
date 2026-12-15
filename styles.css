@@ -596,7 +596,10 @@ tbody td.blank { color: transparent; }
 
 .sr-input {
   flex: none;
-  width: 68px;
+  width: 72px;
+  -webkit-appearance: none;
+  appearance: textfield;
+  -moz-appearance: textfield;
   font: inherit;
   font-size: 12.5px;
   text-align: right;
@@ -606,6 +609,9 @@ tbody td.blank { color: transparent; }
   background: #fcfcfa;
   font-variant-numeric: tabular-nums;
 }
+
+.sr-input::-webkit-outer-spin-button,
+.sr-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 
 .sr-input:focus { outline: none; border-color: var(--accent); background: #fff; }
 .sr-unit { flex: none; font-size: 11.5px; color: var(--muted); }

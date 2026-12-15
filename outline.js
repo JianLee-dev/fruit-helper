@@ -819,6 +819,18 @@
       var b = s(cellText(sheet.cells['B' + row.r], sst));
       if (/신선과일|냉동과일|주간 생산개요|일주/.test(b)) keep.push(row.r);
     });
+    /* 묶음 이름줄(예: '작업량총계', '냉동 작업량'): 아래 줄이 하나라도 남으면 이름줄도 남긴다 */
+    sheet.merges.forEach(function (ref) {
+      var ab = ref.split(':');
+      var A = splitRef(ab[0]), B = splitRef(ab[1] || ab[0]);
+      if (!A || !B || A.c !== B.c || B.row <= A.row) return;
+      if (keep.indexOf(A.row) >= 0) return;
+      var label = s(cellText(sheet.cells[numToCol(A.c) + A.row], sst));
+      if (!label) return;
+      for (var r2 = A.row + 1; r2 <= B.row; r2++) {
+        if (keep.indexOf(r2) >= 0) { keep.push(A.row); return; }
+      }
+    });
     keep.sort(function (a, b) { return a - b; });
 
     /* 행 번호: 위에서 지운 행 수만큼만 당긴다(원래 행 번호 유지) */
@@ -885,6 +897,7 @@
         if (keep[i] >= A.row && keep[i] <= B.row) { if (startRow < 0) startRow = mapRow[keep[i]]; endRow = mapRow[keep[i]]; }
       }
       if (startRow < 0) return;
+      if (startRow === endRow && A.c === B.c) return;   /* 한 칸으로 줄어든 병합은 버린다 */
       var ref2 = numToCol(A.c) + startRow + ':' + numToCol(B.c) + endRow;
       merges.push(ref2);
     });
